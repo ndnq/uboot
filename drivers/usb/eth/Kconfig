@@ -63,3 +63,11 @@ config USB_ETHER_SMSC95XX
 	  Ethernet Devices.
 
 endif
+
+config USB_ETHER_CDC_NCM
+	bool "CDC-NCM (USB Network Control Model) host support"
+	depends on USB_HOST_ETHER
+	help
+	  Host driver for USB CDC-NCM Ethernet devices. Needed for the ASIX
+	  AX88179A, whose PHY only links in its CDC-NCM config (as Linux uses);
+	  the native asix88179 driver cannot drive that variant.
