@@ -24,6 +24,7 @@
 #include <common.h>
 #include <command.h>
 #include <dm.h>
+#include <dm/device-internal.h>
 #include <env.h>
 #include <errno.h>
 #include <log.h>
@@ -435,6 +436,96 @@ int usb_hub_port_connect_change(struct usb_device *dev, int port)
 	return ret;
 }
 
+#if CONFIG_IS_ENABLED(DM_USB)
+/* Remove the DM child device bound to this hub port (stale after a flap). */
+static void usb_hub_remove_port_child(struct usb_device *dev, int port)
+{
+	struct udevice *hub = dev->dev;
+	struct udevice *child, *next;
+
+	if (!hub)
+		return;
+	device_foreach_child_safe(child, next, hub) {
+		struct usb_device *cudev = dev_get_parent_priv(child);
+
+		if (cudev && cudev->portnr == port + 1) {
+			device_remove(child, DM_REMOVE_NORMAL);
+			device_unbind(child);
+		}
+	}
+}
+#else
+static void usb_hub_remove_port_child(struct usb_device *dev, int port) { }
+#endif
+
+/*
+ * Bring up a device that re-enumerates ("flaps") and hold it up.
+ *
+ * The ASIX AX88179A dongle's internal Ethernet RE-ENUMERATES every time the host
+ * selects its non-default (CDC-NCM) configuration, and only stops after the host
+ * has re-driven the whole reset + SetAddress + SetConfig sequence a few times -
+ * exactly what Linux's hub thread does (new device 2 -> 3 -> 4 -> 5, then it
+ * settles). U-Boot's one-shot enumeration catches the device mid-flap and leaves
+ * a stale handle (every later transfer then "EHCI timed out on TD").
+ *
+ * Loop: enumerate, then watch the port; if it reconnects, drop the stale child
+ * and re-enumerate. Stop once the connection has held with NO change for
+ * USB_HUB_SETTLE_MS (settled), or the overall connect_timeout budget is spent.
+ */
+#define USB_HUB_SETTLE_MS	5000
+static int usb_hub_port_connect_settle(struct usb_device *dev, int port,
+				       struct usb_hub_device *hub)
+{
+	ALLOC_CACHE_ALIGN_BUFFER(struct usb_port_status, portsts, 1);
+	int ret = -ENOTCONN;
+	int rounds = 0;
+
+	while (get_timer(0) < hub->connect_timeout) {
+		ulong settle_deadline;
+		bool flapped = false;
+
+		usb_hub_remove_port_child(dev, port);
+		ret = usb_hub_port_connect_change(dev, port);
+		rounds++;
+		if (ret < 0) {
+			/* Dropped off mid-enumeration - let it come back. */
+			usb_clear_port_feature(dev, port + 1,
+					       USB_PORT_FEAT_C_CONNECTION);
+			mdelay(150);
+			continue;
+		}
+
+		/* Enumerated. Watch for a config-switch reconnect. */
+		settle_deadline = get_timer(0) + USB_HUB_SETTLE_MS;
+		while (get_timer(0) < settle_deadline) {
+			unsigned short portstatus, portchange;
+
+			if (usb_get_port_status(dev, port + 1, portsts) < 0) {
+				flapped = true;
+				break;
+			}
+			portstatus = le16_to_cpu(portsts->wPortStatus);
+			portchange = le16_to_cpu(portsts->wPortChange);
+			if ((portchange & USB_PORT_STAT_C_CONNECTION) ||
+			    !(portstatus & USB_PORT_STAT_CONNECTION)) {
+				usb_clear_port_feature(dev, port + 1,
+						       USB_PORT_FEAT_C_CONNECTION);
+				flapped = true;
+				break;
+			}
+			mdelay(100);
+		}
+		if (!flapped) {
+			debug("port %d: settled after %d enumeration(s)\n",
+			      port + 1, rounds);
+			return 0;
+		}
+		debug("port %d: re-enumerating (flap #%d)\n", port + 1, rounds);
+	}
+	debug("port %d: gave up settling after %d rounds\n", port + 1, rounds);
+	return ret;
+}
+
 static int usb_scan_port(struct usb_device_scan *usb_scan)
 {
 	ALLOC_CACHE_ALIGN_BUFFER(struct usb_port_status, portsts, 1);
@@ -508,7 +599,23 @@ static int usb_scan_port(struct usb_device_scan *usb_scan)
 	/* A new USB device is ready at this point */
 	debug("devnum=%d port=%d: USB dev found\n", dev->devnum, i + 1);
 
-	usb_hub_port_connect_change(dev, i);
+	/*
+	 * Enumerate and hold the device up across its re-enumeration flap
+	 * (the AX88179A re-enumerates on every CDC-NCM config select; see
+	 * usb_hub_port_connect_settle). Returns only once it has settled or the
+	 * connect timeout is spent. If it never settles, leave the port in the
+	 * scan list to be retried until connect_timeout, like upstream.
+	 */
+	ret = usb_hub_port_connect_settle(dev, i, hub);
+	if (ret < 0 && (portstatus & USB_PORT_STAT_CONNECTION) &&
+	    get_timer(0) < hub->connect_timeout) {
+		debug("devnum=%d port=%d: not settled yet (%d), retrying\n",
+		      dev->devnum, i + 1, ret);
+		usb_clear_port_feature(dev, i + 1, USB_PORT_FEAT_C_CONNECTION);
+		mdelay(100);
+		return 0;
+	}
+	ret = 0;
 
 	if (portchange & USB_PORT_STAT_C_ENABLE) {
 		debug("port %d enable change, status %x\n", i + 1, portstatus);
