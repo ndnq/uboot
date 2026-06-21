@@ -1084,6 +1084,53 @@ static int usb_prepare_device(struct usb_device *dev, int addr, bool do_read,
 	return 0;
 }
 
+#if defined(CONFIG_USB_ETHER_CDC_NCM)
+/*
+ * Some USB-Ethernet dongles (notably the ASIX AX88179A) expose several configs
+ * and default to a vendor-specific one whose Ethernet PHY never links; they only
+ * work in their CDC-NCM config (as Linux uses). If the default config (index 0)
+ * is vendor-specific, look for a CDC-NCM config and return its index so we can
+ * bring the device up directly in it (switching config afterwards makes these
+ * dongles re-enumerate). Returns the config index, or -1 to keep the default.
+ */
+static int usb_prefer_cdc_ncm(struct usb_device *dev)
+{
+	int ncfg = dev->descriptor.bNumConfigurations;
+	int idx;
+
+	if (dev->config.if_desc[0].desc.bInterfaceClass != USB_CLASS_VENDOR_SPEC)
+		return -1;
+
+	for (idx = 1; idx < ncfg; idx++) {
+		int total = usb_get_configuration_len(dev, idx);
+		u8 *buf;
+		int off, found = -1;
+
+		if (total < 0)
+			continue;
+		buf = malloc_cache_aligned(total);
+		if (!buf)
+			return -1;
+		if (usb_get_configuration_no(dev, idx, buf, total) >= 0) {
+			for (off = 0; off + 7 <= total; off += buf[off]) {
+				if (!buf[off])
+					break;
+				if (buf[off + 1] == USB_DT_INTERFACE &&
+				    buf[off + 5] == USB_CLASS_COMM &&
+				    buf[off + 6] == 0x0d) {	/* CDC-NCM */
+					found = idx;
+					break;
+				}
+			}
+		}
+		free(buf);
+		if (found >= 0)
+			return found;
+	}
+	return -1;
+}
+#endif
+
 int usb_select_config(struct usb_device *dev)
 {
 	unsigned char *tmpbuf = NULL;
@@ -1125,6 +1172,28 @@ int usb_select_config(struct usb_device *dev)
 	}
 	usb_parse_config(dev, tmpbuf, 0);
 	free(tmpbuf);
+#if defined(CONFIG_USB_ETHER_CDC_NCM)
+	{
+		int ncm = usb_prefer_cdc_ncm(dev);
+
+		if (ncm > 0) {
+			int len = usb_get_configuration_len(dev, ncm);
+
+			if (len >= 0) {
+				tmpbuf = malloc_cache_aligned(len);
+				if (tmpbuf &&
+				    usb_get_configuration_no(dev, ncm, tmpbuf,
+							     len) >= 0) {
+					usb_parse_config(dev, tmpbuf, 0);
+					debug("usb: brought up in CDC-NCM config %d\n",
+					      ncm);
+				}
+				free(tmpbuf);
+				tmpbuf = NULL;
+			}
+		}
+	}
+#endif
 	usb_set_maxpacket(dev);
 	/*
 	 * we set the default configuration here
